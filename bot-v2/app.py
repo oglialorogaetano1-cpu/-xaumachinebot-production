@@ -1513,6 +1513,25 @@ async def crm_record_forum_reply(mapping: dict, body: str) -> None:
         log.warning("Registrazione risposta Topic non disponibile: %s", exc)
 
 
+
+async def crm_schema_probe() -> None:
+    """Diagnostica una tantum: verifica quali tabelle CRM il bot puo' leggere."""
+    headers = dict(CRM_HEADERS)
+    headers.pop("Prefer", None)
+    for table in ("crm_leads", "crm_telegram_topics", "crm_messages", "crm_conversations"):
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                r = await client.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=headers, params={"select": "*", "limit": "1"})
+            if r.status_code < 300:
+                rows = r.json()
+                keys = sorted(rows[0].keys()) if rows else []
+                log.info("PROBE %s: ok colonne=%s", table, keys)
+            else:
+                log.info("PROBE %s: %s %s", table, r.status_code, r.text[:120])
+        except Exception as exc:
+            log.info("PROBE %s: errore %s", table, exc)
+
+
 async def forum_operator_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Inoltra al cliente le risposte scritte dagli operatori nel suo Topic."""
     msg = update.effective_message
@@ -3401,6 +3420,7 @@ async def post_init(app):
     else:
         log.warning("Coda messaggi operatore DISATTIVATA (OUTBOX_ENABLED=0)")
     app.create_task(poll_smart_followups(), name="crm-smart-followups")
+    app.create_task(crm_schema_probe(), name="crm-schema-probe")
     app.create_task(poll_signal_room_expirations(app), name="signal-room-24h-enforcement")
     app.create_task(telegram_connectivity_watchdog(app), name="telegram-connectivity-watchdog")
     log.info("Signal room 24h enforcement enabled for %s", SIGNAL_ROOM_URL)
