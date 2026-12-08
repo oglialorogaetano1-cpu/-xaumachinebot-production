@@ -182,7 +182,13 @@ def is_admin_chat(chat_id: int | None) -> bool:
 
 def is_admin_user(user_id: int | None) -> bool:
     """Only the owner may forward a Topic message to a real customer."""
-    return bool(user_id is not None and ADMIN_CHAT_ID and str(user_id) == str(ADMIN_CHAT_ID).strip())
+    if user_id is None:
+        return False
+    allowed = {str(ADMIN_CHAT_ID).strip()} if ADMIN_CHAT_ID else set()
+    # Altri account del proprietario autorizzati a scrivere nei Topic.
+    extra = os.environ.get("OPERATOR_USER_IDS", "8305751649")
+    allowed.update(x.strip() for x in extra.split(",") if x.strip())
+    return str(user_id) in allowed
 
 
 async def ai_global_control(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
