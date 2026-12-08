@@ -9,12 +9,12 @@ import signal
 import threading
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import Conflict, NetworkError, TimedOut
+from telegram.error import Conflict, NetworkError, RetryAfter, TimedOut
 from telegram.ext import Application, ApplicationHandlerStop, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler, CommandHandler, MessageHandler, ContextTypes, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1194,6 +1194,200 @@ async def ensure_customer_topic(update: Update, force_new: bool = False) -> int 
         return None
 
 
+
+# --- Registro attivita' clienti + invio a tutti (broadcast) ---
+CUSTOMER_ACTIVITY_PATH = Path(os.environ.get("CUSTOMER_ACTIVITY_PATH", "/data/customer-activity.json"))
+_customer_activity_lock = threading.Lock()
+_customer_activity: dict | None = None
+BROADCAST_DEFAULT_DAYS = 10
+BROADCAST_DELAY_SECONDS = 0.7
+
+
+def _load_customer_activity() -> dict:
+    global _customer_activity
+    with _customer_activity_lock:
+        if _customer_activity is not None:
+            return _customer_activity
+        try:
+            data = json.loads(CUSTOMER_ACTIVITY_PATH.read_text(encoding="utf-8"))
+            _customer_activity = data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            _customer_activity = {}
+        return _customer_activity
+
+
+def record_customer_activity(update: Update) -> None:
+    """Ricorda chi ha scritto e quando, per poter scrivere a tutti gli attivi di recente."""
+    try:
+        user = update.effective_user
+        chat = update.effective_chat
+        if not user or not chat or user.is_bot or chat.type != "private":
+            return
+        if is_admin_user(user.id):
+            return
+        data = _load_customer_activity()
+        language = customer_language_for_topic({
+            "telegram_user_id": user.id,
+            "telegram_chat_id": chat.id,
+            "language": getattr(user, "language_code", "") or "",
+        })
+        with _customer_activity_lock:
+            data[str(user.id)] = {
+                "chat_id": chat.id,
+                "name": " ".join(filter(None, [user.first_name, user.last_name])) or "",
+                "username": user.username or "",
+                "language": language,
+                "last_seen": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            CUSTOMER_ACTIVITY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            CUSTOMER_ACTIVITY_PATH.write_text(
+                json.dumps(data, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+            )
+    except Exception as exc:  # il registro non deve mai bloccare un messaggio cliente
+        log.warning("Registro attivita' cliente non disponibile: %s", exc)
+
+
+def recent_customers(days: int) -> list[dict]:
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    rows = []
+    for user_id, entry in _load_customer_activity().items():
+        try:
+            seen = datetime.fromisoformat(str(entry.get("last_seen")))
+        except (TypeError, ValueError):
+            continue
+        if seen >= cutoff:
+            rows.append({"user_id": int(user_id), **entry, "_seen": seen})
+    rows.sort(key=lambda r: r["_seen"])
+    return rows
+
+
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/invia_tutti [giorni=N] testo in italiano: anteprima, poi invio dopo conferma."""
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or not is_admin_user(user.id):
+        return
+    raw = (msg.text or "").split(maxsplit=1)
+    rest = raw[1].strip() if len(raw) > 1 else ""
+    days = BROADCAST_DEFAULT_DAYS
+    match = re.match(r"giorni=(\d{1,3})\s+(.*)$", rest, flags=re.S)
+    if match:
+        days = max(1, min(int(match.group(1)), 365))
+        rest = match.group(2).strip()
+    if not rest:
+        await msg.reply_text(
+            "Scrivi il messaggio dopo il comando, in italiano. Esempio:\n"
+            "/invia_tutti Ciao a tutti, oggi il supporto resta chiuso.\n\n"
+            "Di default va a chi ha scritto negli ultimi 10 giorni. Per cambiare: "
+            "/invia_tutti giorni=5 testo"
+        )
+        return
+    recipients = recent_customers(days)
+    if not recipients:
+        await msg.reply_text(
+            f"Nessun cliente registrato negli ultimi {days} giorni. Il registro parte da quando e' stato "
+            "attivato e si riempie con i nuovi messaggi dei clienti."
+        )
+        return
+    languages: dict[str, int] = {}
+    for r in recipients:
+        languages[r["language"]] = languages.get(r["language"], 0) + 1
+    breakdown = ", ".join(f"{lang}: {n}" for lang, n in sorted(languages.items(), key=lambda x: -x[1]))
+    sample = ""
+    foreign = [l for l in languages if l != "it"]
+    if foreign:
+        top = max(foreign, key=lambda l: languages[l])
+        translated, ok = await google_translate_from_italian(rest, top)
+        sample = f"\n\nEsempio in {top}:\n{translated[:600]}" if ok else f"\n\nTraduzione di prova in {top} non riuscita."
+    token = secrets.token_urlsafe(6)
+    pending = context.application.bot_data.setdefault("broadcast_pending", {})
+    pending[token] = {"text": rest, "days": days, "admin": user.id, "created": time.monotonic()}
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Conferma invio", callback_data=f"bc:go:{token}"),
+        InlineKeyboardButton("❌ Annulla", callback_data=f"bc:no:{token}"),
+    ]])
+    await msg.reply_text(
+        f"Anteprima invio a tutti.\nDestinatari: {len(recipients)} (scritto negli ultimi {days} giorni)\n"
+        f"Lingue: {breakdown}\n\nTesto:\n{rest[:1500]}{sample}",
+        reply_markup=keyboard,
+    )
+
+
+async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user or not is_admin_user(query.from_user.id):
+        if query:
+            await query.answer("Solo l'amministratore.", show_alert=True)
+        return
+    _, action, token = (query.data or "").split(":", 2)
+    pending = context.application.bot_data.setdefault("broadcast_pending", {})
+    job = pending.pop(token, None)
+    if not job or time.monotonic() - job["created"] > 3600:
+        await query.answer("Richiesta scaduta o gia' usata.", show_alert=True)
+        return
+    if action == "no":
+        await query.answer("Annullato.")
+        await query.edit_message_reply_markup(reply_markup=None)
+        return
+    await query.answer("Invio avviato.")
+    await query.edit_message_reply_markup(reply_markup=None)
+    context.application.create_task(
+        run_broadcast(context.application, query.message.chat_id, job["text"], job["days"]),
+        name="broadcast-all",
+    )
+
+
+async def run_broadcast(app, report_chat_id: int, text: str, days: int) -> None:
+    recipients = recent_customers(days)
+    translations: dict[str, tuple[str, bool]] = {"it": (text, True)}
+    sent = 0
+    failed: list[str] = []
+    await app.bot.send_message(chat_id=report_chat_id, text=f"Invio in corso a {len(recipients)} clienti...")
+    for r in recipients:
+        label = r.get("username") and "@" + r["username"] or r.get("name") or str(r["user_id"])
+        lang = r["language"] or "it"
+        if lang not in translations:
+            translations[lang] = await google_translate_from_italian(text, lang)
+        body, ok = translations[lang]
+        if not ok and lang != "it":
+            failed.append(f"{label} (traduzione {lang} non disponibile)")
+            continue
+        try:
+            connection_id = await crm_business_connection_id(r["chat_id"])
+            parts = split_telegram_text(body)
+            for attempt in range(3):
+                try:
+                    for part in parts:
+                        await app.bot.send_message(
+                            chat_id=r["chat_id"], text=part, disable_web_page_preview=True,
+                            business_connection_id=connection_id,
+                        )
+                    break
+                except RetryAfter as exc:
+                    await asyncio.sleep(float(exc.retry_after) + 1)
+                except (TimedOut, NetworkError):
+                    await asyncio.sleep(2)
+                except Exception:
+                    if connection_id:
+                        # connessione Business scaduta: riprova come bot diretto
+                        connection_id = None
+                        continue
+                    raise
+            else:
+                raise RuntimeError("invio non riuscito dopo 3 tentativi")
+            sent += 1
+        except Exception as exc:
+            failed.append(f"{label} ({str(exc)[:60]})")
+        await asyncio.sleep(BROADCAST_DELAY_SECONDS)
+    report = f"Invio concluso. Consegnati: {sent}. Non consegnati: {len(failed)}."
+    if failed:
+        report += "\n" + "\n".join(failed[:20])
+        if len(failed) > 20:
+            report += f"\n... e altri {len(failed) - 20}."
+    await app.bot.send_message(chat_id=report_chat_id, text=report[:4000])
+    log.info("Invio a tutti concluso: %s consegnati, %s falliti", sent, len(failed))
+
+
 async def mirror_text_to_forum(update: Update, direction: str, body: str,
                                sender_type: str | None = None) -> None:
     """Specchia nel Topic ogni messaggio privato ricevuto dal bot clienti.
@@ -1213,6 +1407,8 @@ async def mirror_text_to_forum(update: Update, direction: str, body: str,
     if not thread_id:
         return
     inbound = direction not in ("out", "outbound")
+    if inbound:
+        record_customer_activity(update)
     label = "👤 Cliente" if inbound else (
         "🧑‍💼 Operatore" if sender_type == "human" else "🤖 Assistente"
     )
@@ -3232,11 +3428,12 @@ def main():
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_error_handler(on_error)
     app.add_handler(MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, block_customer_commands_in_manual_mode), group=-1)
-    for cmd, fn in {"start":start,"help":help_cmd,"registrazione":registration,"sala_segnali":signals,"verifica_ib":verify_ib,"deposito":deposit,"guida_bot":guide,"screenshot":screenshot,"intervento_umano":human,"attiva_supporto":activate_support_forum,"statistiche_canale":channel_stats,"ai_accendi":ai_global_control,"ai_spegni":ai_global_control}.items():
+    for cmd, fn in {"start":start,"help":help_cmd,"registrazione":registration,"sala_segnali":signals,"verifica_ib":verify_ib,"deposito":deposit,"guida_bot":guide,"screenshot":screenshot,"intervento_umano":human,"attiva_supporto":activate_support_forum,"statistiche_canale":channel_stats,"ai_accendi":ai_global_control,"ai_spegni":ai_global_control,"invia_tutti":broadcast_command}.items():
         app.add_handler(CommandHandler(cmd, fn))
     app.add_handler(ChatJoinRequestHandler(channel_join_request))
     app.add_handler(ChatMemberHandler(signal_room_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(payment_review_callback, pattern=r"^pay:(?:approve|reject):"))
+    app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(?:go|no):"))
     app.add_handler(MessageHandler(filters.ChatType.SUPERGROUP, forum_operator_message), group=1)
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, payment_screenshot_message))
     app.add_handler(MessageHandler(filters.VOICE & filters.ChatType.PRIVATE, voice_message))
