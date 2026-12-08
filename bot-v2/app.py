@@ -2998,94 +2998,6 @@ async def poll_signal_room_expirations(app: Application) -> None:
         await asyncio.sleep(300)
 
 
-def format_puprime_event(event: dict) -> str | None:
-    """Render only verified CRM/official-API events for the private admin chat."""
-    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-    account = str(payload.get("account") or "").strip()
-    masked_account = ("••••" + account[-4:]) if len(account) >= 4 else "non disponibile"
-    event_type = str(event.get("event_type") or "")
-    customer = str(payload.get("customer_name") or event.get("id_utente") or "Cliente non associato")
-    username = str(payload.get("telegram_username") or "").strip().lstrip("@")
-    telegram_line = f"\nTelegram: @{username}" if username else ""
-    if event_type == "account_opened":
-        details = " · ".join(filter(None, [
-            str(payload.get("platform") or "").strip(),
-            str(payload.get("currency") or "").strip(),
-            str(payload.get("account_type") or "").strip(),
-        ]))
-        return (
-            "✅ Nuovo conto PU Prime registrato\n"
-            f"Cliente: {customer}{telegram_line}\nConto: {masked_account}"
-            + (f"\n{details}" if details else "")
-        )
-    if event_type in ("allocation_in", "allocation_out"):
-        direction = "entrata" if event_type == "allocation_in" else "uscita"
-        return (
-            f"🔄 Movimento allocazione PU Prime ({direction})\n"
-            f"Cliente: {customer}{telegram_line}\nConto: {masked_account}\n"
-            "Nota: l’API non certifica deposito/prelievo o importo."
-        )
-    if event_type == "copy_activated":
-        amount = payload.get("amount")
-        currency = str(payload.get("currency") or "USD").strip()
-        amount_line = f"\nImporto verificato nel CRM: {amount} {currency}" if amount is not None else ""
-        return (
-            f"🤖 Copy trading attivato\nCliente: {customer}{telegram_line}\n"
-            f"Strategia: {payload.get('strategy_name') or 'NEXORA AI'}"
-            + amount_line
-        )
-    return None
-
-
-async def poll_puprime_notifications(app: Application) -> None:
-    """Deliver new verified PU Prime/CRM events privately to the administrator.
-
-    A row is marked delivered only after Telegram accepted the notification.
-    No financial amounts are inferred from allocation events.
-    """
-    if not ADMIN_CHAT_ID:
-        log.warning("Notifiche PU Prime non attive: ADMIN_CHAT_ID mancante")
-        return
-    while True:
-        try:
-            headers = dict(CRM_HEADERS)
-            headers.pop("Prefer", None)
-            async with httpx.AsyncClient(timeout=15) as client:
-                # The events table is deliberately protected by RLS.  Read it
-                # only through the tenant-secret RPC, never through a public
-                # table endpoint with the publishable key.
-                response = await client.post(
-                    f"{SUPABASE_URL}/rest/v1/rpc/crm_pull_puprime_notifications",
-                    headers=headers,
-                    json={"p_secret": CRM_TRACKING_SECRET, "p_limit": 25},
-                )
-                if response.status_code >= 300:
-                    log.warning(
-                        "Polling notifiche PU Prime rifiutato %s: %s",
-                        response.status_code,
-                        response.text[:300],
-                    )
-                response.raise_for_status()
-                events = response.json() or []
-                for item in events:
-                    message = format_puprime_event(item)
-                    if not message:
-                        continue
-                    await app.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=message)
-                    marked = await client.post(
-                        f"{SUPABASE_URL}/rest/v1/rpc/crm_ack_puprime_notification",
-                        headers=headers,
-                        json={"p_secret": CRM_TRACKING_SECRET, "p_event_id": item["id"]},
-                    )
-                    marked.raise_for_status()
-                    log.info("Notifica PU Prime consegnata: %s", item.get("event_type"))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.warning("Polling notifiche PU Prime non disponibile: %s", exc)
-        await asyncio.sleep(60)
-
-
 async def channel_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Accoglie, traccia e approva le richieste dei link configurati."""
     request = update.chat_join_request
@@ -3227,7 +3139,6 @@ async def post_init(app):
     app.create_task(poll_operator_outbox(app), name="crm-operator-outbox")
     app.create_task(poll_smart_followups(), name="crm-smart-followups")
     app.create_task(poll_signal_room_expirations(app), name="signal-room-24h-enforcement")
-    app.create_task(poll_puprime_notifications(app), name="puprime-admin-notifications")
     app.create_task(telegram_connectivity_watchdog(app), name="telegram-connectivity-watchdog")
     log.info("Signal room 24h enforcement enabled for %s", SIGNAL_ROOM_URL)
 
