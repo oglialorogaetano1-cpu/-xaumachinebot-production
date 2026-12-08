@@ -1428,7 +1428,10 @@ async def forum_operator_message(update: Update, context: ContextTypes.DEFAULT_T
         await crm_set_ai_control(int(mapping["telegram_chat_id"]), "pause_1h")
     except Exception as exc:
         log.warning("Risposta Topic -> cliente fallita: %s", exc)
-        await msg.reply_text("⚠️ Invio al cliente non riuscito. Riprova tra poco.")
+        detail = ""
+        if "can't initiate conversation" in str(exc).lower():
+            detail = "\nMotivo: la connessione Business con questo cliente non risponde e il cliente non ha mai avviato il bot."
+        await msg.reply_text("⚠️ Invio al cliente non riuscito. Riprova tra poco." + detail)
 
 
 
@@ -1526,25 +1529,28 @@ async def forward_followup_to_topic(app, row: dict) -> None:
         body = str(row.get("body") or "").strip()
         if not body:
             return
+        mirror_parts = split_telegram_text("📤 Follow-up inviato al cliente\n\n" + body)
         try:
-            await app.bot.send_message(
-                chat_id=int(support_forum_chat_id()),
-                message_thread_id=thread_id,
-                text="📤 Follow-up inviato al cliente\n\n" + body,
-                disable_web_page_preview=True,
-            )
+            for part in mirror_parts:
+                await app.bot.send_message(
+                    chat_id=int(support_forum_chat_id()),
+                    message_thread_id=thread_id,
+                    text=part,
+                    disable_web_page_preview=True,
+                )
         except Exception as send_exc:
             if not is_missing_thread_error(send_exc):
                 raise
             thread_id = await ensure_outbox_topic(app, row, force_new=True)
             if not thread_id:
                 return
-            await app.bot.send_message(
-                chat_id=int(support_forum_chat_id()),
-                message_thread_id=thread_id,
-                text="📤 Follow-up inviato al cliente\n\n" + body,
-                disable_web_page_preview=True,
-            )
+            for part in mirror_parts:
+                await app.bot.send_message(
+                    chat_id=int(support_forum_chat_id()),
+                    message_thread_id=thread_id,
+                    text=part,
+                    disable_web_page_preview=True,
+                )
         await ack_followup_topic_mirror(row.get("id"))
         log.info("Follow-up inoltrato nel Topic CRM: %s -> thread %s", row.get("id"), thread_id)
     except Exception as exc:
@@ -1592,6 +1598,28 @@ async def crm_business_connection_id(chat_id: int | str) -> str | None:
     return None
 
 
+def split_telegram_text(text: str, limit: int = 4000) -> list[str]:
+    """Spezza un testo lungo in parti valide per Telegram (max 4096 caratteri)."""
+    text = str(text or "")
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        cut = rest.rfind("\n\n", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        parts.append(rest)
+    return [p for p in parts if p]
+
+
 async def poll_operator_outbox(app) -> None:
     headers = dict(CRM_HEADERS); headers.pop("Prefer", None)
     failed_recently: dict[str, float] = {}
@@ -1613,12 +1641,14 @@ async def poll_operator_outbox(app) -> None:
                 error_text = None
                 try:
                     business_connection_id = await crm_business_connection_id(row["telegram_chat_id"])
+                    chunks = split_telegram_text(row["body"])
                     try:
-                        await app.bot.send_message(
-                            chat_id=row["telegram_chat_id"],
-                            text=row["body"],
-                            business_connection_id=business_connection_id,
-                        )
+                        for chunk in chunks:
+                            await app.bot.send_message(
+                                chat_id=row["telegram_chat_id"],
+                                text=chunk,
+                                business_connection_id=business_connection_id,
+                            )
                     except Exception as business_exc:
                         # A Telegram Business connection can expire while the
                         # client is still reachable by the support bot.  Fall
@@ -1629,10 +1659,11 @@ async def poll_operator_outbox(app) -> None:
                                 "Connessione Business non valida per %s; invio diretto di ripiego",
                                 row.get("id"),
                             )
-                            await app.bot.send_message(
-                                chat_id=row["telegram_chat_id"],
-                                text=row["body"],
-                            )
+                            for chunk in chunks:
+                                await app.bot.send_message(
+                                    chat_id=row["telegram_chat_id"],
+                                    text=chunk,
+                                )
                             business_connection_id = None
                         else:
                             raise
