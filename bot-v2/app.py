@@ -3179,7 +3179,10 @@ async def post_init(app):
     if configured_forum:
         ACTIVE_SUPPORT_FORUM_CHAT_ID = configured_forum
     log.info("Telegram support Forum configured: %s", bool(support_forum_chat_id()))
-    app.create_task(poll_operator_outbox(app), name="crm-operator-outbox")
+    if os.environ.get("OUTBOX_ENABLED", "1").strip() not in ("0", "false", "False", "no"):
+        app.create_task(poll_operator_outbox(app), name="crm-operator-outbox")
+    else:
+        log.warning("Coda messaggi operatore DISATTIVATA (OUTBOX_ENABLED=0)")
     app.create_task(poll_smart_followups(), name="crm-smart-followups")
     app.create_task(poll_signal_room_expirations(app), name="signal-room-24h-enforcement")
     app.create_task(telegram_connectivity_watchdog(app), name="telegram-connectivity-watchdog")
