@@ -1544,6 +1544,21 @@ async def forum_operator_message(update: Update, context: ContextTypes.DEFAULT_T
         else:
             await msg.reply_text("✅ IA attiva per questo cliente.")
         return
+    if command == "/lingua":
+        # /lingua en  -> fissa la lingua del cliente (resta anche dopo i riavvii,
+        # perche' viene salvata nel CRM). /lingua senza codice mostra quella attuale.
+        parts = (msg.text or "").strip().split()
+        if len(parts) < 2:
+            await msg.reply_text(f"Lingua attuale del cliente: {customer_language_for_topic(mapping)}. Per cambiarla scrivi ad esempio /lingua en")
+            return
+        code = parts[1].split("-", 1)[0].lower()
+        if not re.fullmatch(r"[a-z]{2,3}", code):
+            await msg.reply_text("Codice lingua non valido. Esempi: /lingua en, /lingua es, /lingua de")
+            return
+        remember_customer_language(int(mapping["telegram_user_id"]), int(mapping["telegram_chat_id"]), code)
+        await crm_set_customer_language(int(mapping["telegram_user_id"]), code)
+        await msg.reply_text(f"✅ Lingua del cliente impostata su: {code}. Scrivi in italiano, il cliente riceve in {code}.")
+        return
     if (msg.text or "").startswith("/"):
         return
     try:
