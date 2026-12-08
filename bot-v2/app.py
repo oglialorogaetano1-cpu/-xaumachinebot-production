@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import Conflict
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import Application, ApplicationHandlerStop, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler, CommandHandler, MessageHandler, ContextTypes, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1356,14 +1356,26 @@ async def forum_operator_message(update: Update, context: ContextTypes.DEFAULT_T
                 # Se entrambi non rispondono, il testo resta nel Topic.
                 await msg.reply_text("⚠️ Traduzione non disponibile: il messaggio resta nel Topic e non viene inviato nella lingua sbagliata.")
                 return
-            try:
-                await context.bot.send_message(
-                    chat_id=int(mapping["telegram_chat_id"]),
-                    text=body,
-                    disable_web_page_preview=True,
-                    business_connection_id=mapping.get("business_connection_id"),
-                )
-            except Exception as business_error:
+            business_error = None
+            for attempt in range(3):
+                try:
+                    await context.bot.send_message(
+                        chat_id=int(mapping["telegram_chat_id"]),
+                        text=body,
+                        disable_web_page_preview=True,
+                        business_connection_id=mapping.get("business_connection_id"),
+                    )
+                    business_error = None
+                    break
+                except Exception as exc_try:
+                    business_error = exc_try
+                    # Errori di rete temporanei (es. durante un riavvio):
+                    # ritenta la stessa rotta Business prima del ripiego.
+                    transient = isinstance(exc_try, (TimedOut, NetworkError, httpx.TransportError))
+                    if not transient or attempt == 2:
+                        break
+                    await asyncio.sleep(1.5 * (attempt + 1))
+            if business_error is not None:
                 # A stale Business connection must not prevent an operator
                 # message from reaching a customer who has started the bot.
                 log.warning("Invio Business Topic fallito, provo chat diretta: %s", business_error)
