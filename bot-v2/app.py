@@ -1141,15 +1141,26 @@ async def google_translate_to_italian(text: str, declared_language: str) -> tupl
     return "", False, language
 
 
-async def ensure_customer_topic(update: Update) -> int | None:
-    """Crea un Topic per il cliente, riusando sempre quello gia' salvato."""
+def is_missing_thread_error(exc: Exception) -> bool:
+    """True se Telegram dice che il Topic salvato non esiste piu'."""
+    text = str(exc).lower()
+    return "message thread not found" in text or "topic_deleted" in text or "topic_closed" in text
+
+
+async def ensure_customer_topic(update: Update, force_new: bool = False) -> int | None:
+    """Crea un Topic per il cliente, riusando sempre quello gia' salvato.
+
+    Con ``force_new`` ignora l'associazione salvata: serve quando il Topic e'
+    stato cancellato dal gruppo e Telegram risponde "Message thread not found".
+    """
     forum_chat_id = support_forum_chat_id()
     if not forum_chat_id or not update.effective_user or not update.effective_chat:
         return None
     user = update.effective_user
-    existing = await crm_topic_lookup(telegram_user_id=user.id)
-    if existing.get("message_thread_id"):
-        return int(existing["message_thread_id"])
+    if not force_new:
+        existing = await crm_topic_lookup(telegram_user_id=user.id)
+        if existing.get("message_thread_id"):
+            return int(existing["message_thread_id"])
 
     raw_name = user.full_name or f"Cliente {user.id}"
     if user.username:
@@ -1253,6 +1264,24 @@ async def mirror_text_to_forum(update: Update, direction: str, body: str,
         )
     except Exception as exc:
         log.warning("Inoltro testo al Topic fallito: %s", exc)
+        if not is_missing_thread_error(exc):
+            return
+        # Il Topic salvato non esiste piu' (cancellato o ricreato a mano):
+        # ne creiamo uno nuovo, aggiorniamo l'associazione e rimandiamo il
+        # messaggio con la traduzione, che altrimenti andrebbe perso.
+        new_thread_id = await ensure_customer_topic(update, force_new=True)
+        if not new_thread_id:
+            return
+        try:
+            await update.get_bot().send_message(
+                chat_id=int(forum_chat_id),
+                message_thread_id=new_thread_id,
+                text=f"{label}\n{topic_body}",
+                disable_web_page_preview=True,
+            )
+            log.info("Topic cliente ricreato (thread %s) e messaggio reinoltrato", new_thread_id)
+        except Exception as retry_exc:
+            log.warning("Reinoltro nel nuovo Topic fallito: %s", retry_exc)
 
 
 async def crm_record_forum_reply(mapping: dict, body: str) -> None:
@@ -1428,13 +1457,13 @@ async def crm_ai_attiva(chat_id: int) -> bool:
         log.warning("Controllo stato IA non riuscito, IA resta ferma: %s", exc)
     return False
 
-async def ensure_outbox_topic(app, row: dict) -> int | None:
+async def ensure_outbox_topic(app, row: dict, force_new: bool = False) -> int | None:
     """Recupera o crea il Topic anche per lead nati prima dell'attivazione Forum."""
     forum = support_forum_chat_id()
     chat_id = int(str(row.get("telegram_chat_id") or "0"))
     if not forum or not chat_id:
         return None
-    mapping = await crm_topic_lookup(telegram_user_id=chat_id)
+    mapping = {} if force_new else await crm_topic_lookup(telegram_user_id=chat_id)
     if mapping.get("message_thread_id"):
         return int(mapping["message_thread_id"])
     raw_name = str(row.get("full_name") or f"Cliente {chat_id}")
@@ -1485,12 +1514,25 @@ async def forward_followup_to_topic(app, row: dict) -> None:
         body = str(row.get("body") or "").strip()
         if not body:
             return
-        await app.bot.send_message(
-            chat_id=int(support_forum_chat_id()),
-            message_thread_id=thread_id,
-            text="📤 Follow-up inviato al cliente\n\n" + body,
-            disable_web_page_preview=True,
-        )
+        try:
+            await app.bot.send_message(
+                chat_id=int(support_forum_chat_id()),
+                message_thread_id=thread_id,
+                text="📤 Follow-up inviato al cliente\n\n" + body,
+                disable_web_page_preview=True,
+            )
+        except Exception as send_exc:
+            if not is_missing_thread_error(send_exc):
+                raise
+            thread_id = await ensure_outbox_topic(app, row, force_new=True)
+            if not thread_id:
+                return
+            await app.bot.send_message(
+                chat_id=int(support_forum_chat_id()),
+                message_thread_id=thread_id,
+                text="📤 Follow-up inviato al cliente\n\n" + body,
+                disable_web_page_preview=True,
+            )
         await ack_followup_topic_mirror(row.get("id"))
         log.info("Follow-up inoltrato nel Topic CRM: %s -> thread %s", row.get("id"), thread_id)
     except Exception as exc:
