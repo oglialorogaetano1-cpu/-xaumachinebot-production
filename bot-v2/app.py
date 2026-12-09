@@ -1365,17 +1365,19 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     user = update.effective_user
     if not msg or not user or not is_admin_user(user.id):
         return
-    raw = (msg.text or "").split(maxsplit=1)
+    raw = (msg.text or msg.caption or "").split(maxsplit=1)
     rest = raw[1].strip() if len(raw) > 1 else ""
+    photo_id = msg.photo[-1].file_id if msg.photo else ""
     days = BROADCAST_DEFAULT_DAYS
     match = re.match(r"giorni=(\d{1,3})\s+(.*)$", rest, flags=re.S)
     if match:
         days = max(1, min(int(match.group(1)), 365))
         rest = match.group(2).strip()
-    if not rest:
+    if not rest and not photo_id:
         await msg.reply_text(
             "Scrivi il messaggio dopo il comando, in italiano. Esempio:\n"
             "/invia_tutti Ciao a tutti, oggi il supporto resta chiuso.\n\n"
+            "Per inviare anche una foto: mandala con la didascalia che inizia con /invia_tutti.\n\n"
             "Di default va a chi ha scritto negli ultimi 10 giorni. Per cambiare: "
             "/invia_tutti giorni=5 testo"
         )
@@ -1393,22 +1395,29 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     breakdown = ", ".join(f"{lang}: {n}" for lang, n in sorted(languages.items(), key=lambda x: -x[1]))
     sample = ""
     foreign = [l for l in languages if l != "it"]
-    if foreign:
+    if foreign and rest:
         top = max(foreign, key=lambda l: languages[l])
         translated, ok = await google_translate_from_italian(rest, top)
         sample = f"\n\nEsempio in {top}:\n{translated[:600]}" if ok else f"\n\nTraduzione di prova in {top} non riuscita."
     token = secrets.token_urlsafe(6)
     pending = context.application.bot_data.setdefault("broadcast_pending", {})
-    pending[token] = {"text": rest, "days": days, "admin": user.id, "created": time.monotonic()}
+    pending[token] = {"text": rest, "photo": photo_id, "days": days, "admin": user.id, "created": time.monotonic()}
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Conferma invio", callback_data=f"bc:go:{token}"),
         InlineKeyboardButton("❌ Annulla", callback_data=f"bc:no:{token}"),
     ]])
     await msg.reply_text(
         f"Anteprima invio a tutti.\nDestinatari: {len(recipients)} (scritto negli ultimi {days} giorni)\n"
-        f"Lingue: {breakdown}\n\nTesto:\n{rest[:1500]}{sample}",
+        f"Lingue: {breakdown}\n{'Con foto allegata.' if photo_id else ''}\n\nTesto:\n{rest[:1500]}{sample}",
         reply_markup=keyboard,
     )
+
+
+async def broadcast_photo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Foto con didascalia '/invia_tutti ...': stessa anteprima e conferma del comando testuale."""
+    if update.effective_user and is_admin_user(update.effective_user.id):
+        await broadcast_command(update, context)
+        raise ApplicationHandlerStop
 
 
 async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1430,12 +1439,12 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer("Invio avviato.")
     await query.edit_message_reply_markup(reply_markup=None)
     context.application.create_task(
-        run_broadcast(context.application, query.message.chat_id, job["text"], job["days"]),
+        run_broadcast(context.application, query.message.chat_id, job["text"], job["days"], job.get("photo", "")),
         name="broadcast-all",
     )
 
 
-async def run_broadcast(app, report_chat_id: int, text: str, days: int) -> None:
+async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id: str = "") -> None:
     recipients = await crm_recent_customers(days)
     translations: dict[str, tuple[str, bool]] = {"it": (text, True)}
     sent = 0
@@ -1455,6 +1464,15 @@ async def run_broadcast(app, report_chat_id: int, text: str, days: int) -> None:
             parts = split_telegram_text(body)
             for attempt in range(3):
                 try:
+                    if photo_id:
+                        short = len(body) <= 1000
+                        await app.bot.send_photo(
+                            chat_id=r["chat_id"], photo=photo_id,
+                            caption=body if short else None,
+                            business_connection_id=connection_id,
+                        )
+                        if short or not body.strip():
+                            break
                     for part in parts:
                         await app.bot.send_message(
                             chat_id=r["chat_id"], text=part, disable_web_page_preview=True,
@@ -3576,6 +3594,7 @@ def main():
     app.add_handler(ChatMemberHandler(signal_room_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(payment_review_callback, pattern=r"^pay:(?:approve|reject):"))
     app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(?:go|no):"))
+    app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"^/invia_tutti") & filters.ChatType.PRIVATE, broadcast_photo_command), group=-1)
     app.add_handler(MessageHandler(filters.ChatType.SUPERGROUP, forum_operator_message), group=1)
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, payment_screenshot_message))
     app.add_handler(MessageHandler(filters.VOICE & filters.ChatType.PRIVATE, voice_message))
