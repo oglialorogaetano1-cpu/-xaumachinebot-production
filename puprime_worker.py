@@ -135,7 +135,15 @@ async def puprime_api_request(session, endpoint, start_time, end_time):
     if response.status != 200 or not isinstance(body, dict) or body.get("code") != 1:
         # API bodies can contain sensitive operational data. Keep logs useful
         # without persisting raw responses or credentials.
-        raise RuntimeError("PU Prime API rejected " + endpoint)
+        detail = ""
+        if isinstance(body, dict):
+            detail = " http=%s code=%s msg=%s" % (
+                response.status, body.get("code"),
+                str(body.get("msg") or body.get("message") or "")[:100],
+            )
+        else:
+            detail = " http=%s" % response.status
+        raise RuntimeError("PU Prime API rejected " + endpoint + detail)
     data = body.get("data")
     return data if isinstance(data, list) else []
 
