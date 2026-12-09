@@ -1313,6 +1313,13 @@ async def crm_detect_language_for_chat(telegram_chat_id: int) -> str:
     return ""
 
 
+def _has_deposit(value) -> bool:
+    try:
+        return float(value or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 async def crm_recent_customers(days: int) -> list[dict]:
     """Tutti i clienti con almeno un messaggio (ricevuto o inviato) negli ultimi N giorni, dal CRM."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
@@ -1329,7 +1336,7 @@ async def crm_recent_customers(days: int) -> list[dict]:
         for i in range(0, len(lead_ids), 80):
             chunk = lead_ids[i:i + 80]
             leads = await _crm_get("crm_leads", {
-                "select": "id,telegram_chat_id,telegram_user_id,full_name,username,language",
+                "select": "id,telegram_chat_id,telegram_user_id,full_name,username,language,deposit_total",
                 "id": f"in.({','.join(chunk)})", "telegram_chat_id": "not.is.null"})
             for lead in leads:
                 try:
@@ -1350,6 +1357,7 @@ async def crm_recent_customers(days: int) -> list[dict]:
                     "user_id": user_id, "chat_id": chat_id,
                     "name": lead.get("full_name") or "", "username": lead.get("username") or "",
                     "language": language,
+                    "deposited": _has_deposit(lead.get("deposit_total")),
                 }
     except Exception as exc:
         log.warning("Elenco clienti dal CRM non disponibile: %s", exc)
@@ -1369,10 +1377,17 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     rest = raw[1].strip() if len(raw) > 1 else ""
     photo_id = msg.photo[-1].file_id if msg.photo else ""
     days = BROADCAST_DEFAULT_DAYS
-    match = re.match(r"giorni=(\d{1,3})\s+(.*)$", rest, flags=re.S)
-    if match:
-        days = max(1, min(int(match.group(1)), 365))
-        rest = match.group(2).strip()
+    exclude_deposited = False
+    while True:
+        match = re.match(r"(giorni=\d{1,3}|escludi=depositi)(?:\s+(.*))?$", rest, flags=re.S | re.I)
+        if not match:
+            break
+        option = match.group(1).lower()
+        if option.startswith("giorni="):
+            days = max(1, min(int(option.split("=")[1]), 365))
+        else:
+            exclude_deposited = True
+        rest = (match.group(2) or "").strip()
     if not rest and not photo_id:
         await msg.reply_text(
             "Scrivi il messaggio dopo il comando, in italiano. Esempio:\n"
@@ -1383,6 +1398,10 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         return
     recipients = await crm_recent_customers(days)
+    excluded = 0
+    if exclude_deposited:
+        excluded = sum(1 for r in recipients if r.get("deposited"))
+        recipients = [r for r in recipients if not r.get("deposited")]
     if not recipients:
         await msg.reply_text(
             f"Nessun cliente registrato negli ultimi {days} giorni. Il registro parte da quando e' stato "
@@ -1404,7 +1423,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         sample = f"\n\nEsempio in {top}:\n{translated[:600]}" if ok else f"\n\nTraduzione di prova in {top} non riuscita."
     token = secrets.token_urlsafe(6)
     pending = context.application.bot_data.setdefault("broadcast_pending", {})
-    pending[token] = {"text": rest, "photo": photo_id, "days": days, "admin": user.id, "created": time.monotonic(), "test_lang": test_lang}
+    pending[token] = {"text": rest, "photo": photo_id, "days": days, "admin": user.id, "created": time.monotonic(), "test_lang": test_lang, "exclude_deposited": exclude_deposited}
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Conferma invio", callback_data=f"bc:go:{token}"),
         InlineKeyboardButton("❌ Annulla", callback_data=f"bc:no:{token}"),
@@ -1413,7 +1432,8 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     ]])
     await msg.reply_text(
         f"Anteprima invio a tutti.\nDestinatari: {len(recipients)} (scritto negli ultimi {days} giorni)\n"
-        f"Lingue: {breakdown}\n{'Con foto allegata.' if photo_id else ''}\n\nTesto:\n{rest[:1500]}{sample}",
+        f"Lingue: {breakdown}\n{'Con foto allegata.' if photo_id else ''}"
+        f"{chr(10) + 'Esclusi perche hanno gia depositato: ' + str(excluded) if exclude_deposited else ''}\n\nTesto:\n{rest[:1500]}{sample}",
         reply_markup=keyboard,
     )
 
@@ -1469,13 +1489,15 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer("Invio avviato.")
     await query.edit_message_reply_markup(reply_markup=None)
     context.application.create_task(
-        run_broadcast(context.application, query.message.chat_id, job["text"], job["days"], job.get("photo", "")),
+        run_broadcast(context.application, query.message.chat_id, job["text"], job["days"], job.get("photo", ""), job.get("exclude_deposited", False)),
         name="broadcast-all",
     )
 
 
-async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id: str = "") -> None:
+async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id: str = "", exclude_deposited: bool = False) -> None:
     recipients = await crm_recent_customers(days)
+    if exclude_deposited:
+        recipients = [r for r in recipients if not r.get("deposited")]
     translations: dict[str, tuple[str, bool]] = {"it": (text, True)}
     sent = 0
     failed: list[str] = []
