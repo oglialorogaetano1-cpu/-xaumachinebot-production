@@ -249,9 +249,15 @@ async def api_once():
         # The documented commission endpoint may only run from 00:00 to 06:00
         # PU Prime server time and at most once per five minutes.
         if 0 <= end_time.hour < 6:
-            commission_rows = await puprime_api_request(
-                session, "/api/ibData/commissionData", start_time, end_time
-            )
+            # Le commissioni sono facoltative: se PU Prime e' in manutenzione
+            # o rifiuta la richiesta, i conti clienti si sincronizzano lo stesso.
+            try:
+                commission_rows = await puprime_api_request(
+                    session, "/api/ibData/commissionData", start_time, end_time
+                )
+            except RuntimeError as exc:
+                event("PU_COMMISSION_SKIPPED", reason=str(exc)[:160])
+                commission_rows = []
     rows, allocations = normalize_official_api(
         account_rows, commission_rows, allocation_rows
     )
