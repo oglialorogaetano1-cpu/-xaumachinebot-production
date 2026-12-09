@@ -1367,6 +1367,40 @@ async def crm_recent_customers(days: int) -> list[dict]:
     return sorted(result.values(), key=lambda r: str(r.get("name") or ""))
 
 
+async def broadcast_check_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/invia_verifica [giorni]: controlla, senza inviare niente, chi e' raggiungibile."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not msg or not user or not is_admin_user(user.id):
+        return
+    days = BROADCAST_DEFAULT_DAYS
+    if context.args and context.args[0].isdigit():
+        days = max(1, min(int(context.args[0]), 365))
+    recipients = await crm_recent_customers(days)
+    await msg.reply_text(f"Controllo {len(recipients)} clienti, senza inviare nulla...")
+    business, direct_ok, unreachable = [], [], []
+    for r in recipients:
+        label = r.get("username") and "@" + r["username"] or r.get("name") or str(r["user_id"])
+        connection_id = await crm_business_connection_id(r["chat_id"])
+        if connection_id:
+            business.append(label)
+            continue
+        try:
+            await context.bot.get_chat(r["chat_id"])
+            direct_ok.append(label)
+        except Exception as exc:
+            unreachable.append(f"{label} ({str(exc)[:50]})")
+        await asyncio.sleep(0.2)
+    text = (
+        f"Con connessione Business salvata: {len(business)}\n"
+        f"Senza Business ma raggiungibili dal bot: {len(direct_ok)}\n"
+        f"Non raggiungibili (il bot non puo' scrivere): {len(unreachable)}"
+    )
+    if unreachable:
+        text += "\n" + "\n".join(unreachable[:25])
+    await msg.reply_text(text[:4000])
+
+
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/invia_tutti [giorni=N] testo in italiano: anteprima, poi invio dopo conferma."""
     msg = update.effective_message
@@ -3644,7 +3678,7 @@ def main():
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_error_handler(on_error)
     app.add_handler(MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, block_customer_commands_in_manual_mode), group=-1)
-    for cmd, fn in {"start":start,"help":help_cmd,"registrazione":registration,"sala_segnali":signals,"verifica_ib":verify_ib,"deposito":deposit,"guida_bot":guide,"screenshot":screenshot,"intervento_umano":human,"attiva_supporto":activate_support_forum,"statistiche_canale":channel_stats,"ai_accendi":ai_global_control,"ai_spegni":ai_global_control,"invia_tutti":broadcast_command}.items():
+    for cmd, fn in {"start":start,"help":help_cmd,"registrazione":registration,"sala_segnali":signals,"verifica_ib":verify_ib,"deposito":deposit,"guida_bot":guide,"screenshot":screenshot,"intervento_umano":human,"attiva_supporto":activate_support_forum,"statistiche_canale":channel_stats,"ai_accendi":ai_global_control,"ai_spegni":ai_global_control,"invia_tutti":broadcast_command,"invia_verifica":broadcast_check_command}.items():
         app.add_handler(CommandHandler(cmd, fn))
     app.add_handler(ChatJoinRequestHandler(channel_join_request))
     app.add_handler(ChatMemberHandler(signal_room_member_update, ChatMemberHandler.CHAT_MEMBER))
