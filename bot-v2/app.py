@@ -1501,6 +1501,7 @@ async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id
     translations: dict[str, tuple[str, bool]] = {"it": (text, True)}
     sent = 0
     failed: list[str] = []
+    log.info("BROADCAST avviato: %s destinatari, foto=%s, esclusi_depositi=%s", len(recipients), bool(photo_id), exclude_deposited)
     await app.bot.send_message(chat_id=report_chat_id, text=f"Invio in corso a {len(recipients)} clienti...")
     for r in recipients:
         label = r.get("username") and "@" + r["username"] or r.get("name") or str(r["user_id"])
@@ -1545,6 +1546,7 @@ async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id
                 raise RuntimeError("invio non riuscito dopo 3 tentativi")
             sent += 1
         except Exception as exc:
+            log.warning("BROADCAST errore verso %s chat=%s: %s", label, r.get("chat_id"), exc)
             failed.append(f"{label} ({str(exc)[:60]})")
         await asyncio.sleep(BROADCAST_DELAY_SECONDS)
     report = f"✅ Inviato correttamente a: {sent} lead"
