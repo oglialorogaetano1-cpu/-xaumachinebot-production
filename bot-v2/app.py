@@ -1606,6 +1606,19 @@ async def crm_record_forum_reply(mapping: dict, body: str) -> None:
 
 
 
+
+async def puprime_worker_probe() -> None:
+    """Diagnostica: legge lo stato del servizio di sincronizzazione PU Prime (rete interna)."""
+    await asyncio.sleep(20)
+    for url in ("http://puprime-sync-worker.railway.internal:8080/health",):
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                r = await client.get(url)
+            log.info("WORKERPROBE %s %s", r.status_code, r.text[:700])
+        except Exception as exc:
+            log.info("WORKERPROBE errore %s", exc)
+
+
 async def forum_operator_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Inoltra al cliente le risposte scritte dagli operatori nel suo Topic."""
     msg = update.effective_message
@@ -3508,6 +3521,7 @@ async def post_init(app):
     else:
         log.warning("Coda messaggi operatore DISATTIVATA (OUTBOX_ENABLED=0)")
     app.create_task(poll_smart_followups(), name="crm-smart-followups")
+    app.create_task(puprime_worker_probe(), name="puprime-worker-probe")
     app.create_task(poll_signal_room_expirations(app), name="signal-room-24h-enforcement")
     app.create_task(telegram_connectivity_watchdog(app), name="telegram-connectivity-watchdog")
     log.info("Signal room 24h enforcement enabled for %s", SIGNAL_ROOM_URL)
