@@ -1495,7 +1495,9 @@ async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id
         except Exception as exc:
             failed.append(f"{label} ({str(exc)[:60]})")
         await asyncio.sleep(BROADCAST_DELAY_SECONDS)
-    report = f"Invio concluso. Consegnati: {sent}. Non consegnati: {len(failed)}."
+    report = f"✅ Inviato correttamente a: {sent} lead"
+    if failed:
+        report += f"\n⚠️ Non consegnati: {len(failed)}"
     if failed:
         report += "\n" + "\n".join(failed[:20])
         if len(failed) > 20:
