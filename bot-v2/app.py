@@ -2260,6 +2260,10 @@ async def crm_puprime_context(update: Update, candidate_text: str = "") -> dict:
     univoco. In caso di omonimia non aggiorna il lead e chiede un identificativo.
     """
     if not CRM_TRACKING_SECRET or not update.effective_user or not update.effective_chat:
+        log.warning(
+            "PU Prime lookup saltato: secret=%s utente=%s chat=%s",
+            bool(CRM_TRACKING_SECRET), bool(update.effective_user), bool(update.effective_chat),
+        )
         return {"status": "unavailable"}
     payload = {
         "p_secret": CRM_TRACKING_SECRET,
@@ -2281,6 +2285,10 @@ async def crm_puprime_context(update: Update, candidate_text: str = "") -> dict:
             log.warning("PU Prime lookup %s: %s", r.status_code, r.text[:300])
             return {"status": "unavailable"}
         data = r.json()
+        if not isinstance(data, dict):
+            log.warning("PU Prime lookup: risposta inattesa tipo=%s valore=%s", type(data).__name__, str(data)[:200])
+        elif data.get("status") == "unavailable":
+            log.warning("PU Prime lookup: il CRM risponde unavailable: %s", str(data)[:300])
         result = data if isinstance(data, dict) else {"status": "unavailable"}
         # The IB portal may show a name without accents while a customer types
         # the same name with accents (for example Vetro/Vetrò). Retry only a
