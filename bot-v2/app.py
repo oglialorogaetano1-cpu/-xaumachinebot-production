@@ -1394,17 +1394,22 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         languages[r["language"]] = languages.get(r["language"], 0) + 1
     breakdown = ", ".join(f"{lang}: {n}" for lang, n in sorted(languages.items(), key=lambda x: -x[1]))
     sample = ""
+    test_lang = "it"
     foreign = [l for l in languages if l != "it"]
+    if foreign:
+        test_lang = "en" if "en" in foreign else max(foreign, key=lambda l: languages[l])
     if foreign and rest:
         top = max(foreign, key=lambda l: languages[l])
         translated, ok = await google_translate_from_italian(rest, top)
         sample = f"\n\nEsempio in {top}:\n{translated[:600]}" if ok else f"\n\nTraduzione di prova in {top} non riuscita."
     token = secrets.token_urlsafe(6)
     pending = context.application.bot_data.setdefault("broadcast_pending", {})
-    pending[token] = {"text": rest, "photo": photo_id, "days": days, "admin": user.id, "created": time.monotonic()}
+    pending[token] = {"text": rest, "photo": photo_id, "days": days, "admin": user.id, "created": time.monotonic(), "test_lang": test_lang}
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Conferma invio", callback_data=f"bc:go:{token}"),
         InlineKeyboardButton("❌ Annulla", callback_data=f"bc:no:{token}"),
+    ], [
+        InlineKeyboardButton("🧪 Prova su di me", callback_data=f"bc:test:{token}"),
     ]])
     await msg.reply_text(
         f"Anteprima invio a tutti.\nDestinatari: {len(recipients)} (scritto negli ultimi {days} giorni)\n"
@@ -1428,6 +1433,31 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     _, action, token = (query.data or "").split(":", 2)
     pending = context.application.bot_data.setdefault("broadcast_pending", {})
+    if action == "test":
+        job = pending.get(token)
+        if not job or time.monotonic() - job["created"] > 3600:
+            await query.answer("Richiesta scaduta o gia' usata.", show_alert=True)
+            return
+        await query.answer("Ti mando la prova.")
+        lang = job.get("test_lang") or "it"
+        body, ok = await google_translate_from_italian(job["text"], lang) if job["text"] else ("", True)
+        if not ok:
+            body, lang = job["text"], "it"
+        try:
+            chat_id = query.from_user.id
+            if job.get("photo"):
+                short = len(body) <= 1000
+                await context.bot.send_photo(chat_id=chat_id, photo=job["photo"], caption=body if short and body else None)
+                if body and not short:
+                    for part in split_telegram_text(body):
+                        await context.bot.send_message(chat_id=chat_id, text=part, disable_web_page_preview=True)
+            else:
+                for part in split_telegram_text(body):
+                    await context.bot.send_message(chat_id=chat_id, text=part, disable_web_page_preview=True)
+            await context.bot.send_message(chat_id=chat_id, text=f"🧪 Questa era la prova, come la vedrebbe un cliente con lingua: {lang}. Nessun cliente ha ricevuto niente. Per l'invio vero premi Conferma sull'anteprima.")
+        except Exception as exc:
+            await context.bot.send_message(chat_id=query.from_user.id, text=f"⚠️ Prova non riuscita: {str(exc)[:200]}")
+        return
     job = pending.pop(token, None)
     if not job or time.monotonic() - job["created"] > 3600:
         await query.answer("Richiesta scaduta o gia' usata.", show_alert=True)
@@ -3595,7 +3625,7 @@ def main():
     app.add_handler(ChatJoinRequestHandler(channel_join_request))
     app.add_handler(ChatMemberHandler(signal_room_member_update, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(payment_review_callback, pattern=r"^pay:(?:approve|reject):"))
-    app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(?:go|no):"))
+    app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(?:go|no|test):"))
     app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"^/invia_tutti") & filters.ChatType.PRIVATE, broadcast_photo_command), group=-1)
     app.add_handler(MessageHandler(filters.ChatType.SUPERGROUP, forum_operator_message), group=1)
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, payment_screenshot_message))
