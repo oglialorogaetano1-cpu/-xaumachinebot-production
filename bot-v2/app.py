@@ -1267,6 +1267,98 @@ def recent_customers(days: int) -> list[dict]:
     return rows
 
 
+
+async def _crm_get(table: str, params: dict) -> list:
+    headers = dict(CRM_HEADERS)
+    headers.pop("Prefer", None)
+    async with httpx.AsyncClient(timeout=25) as client:
+        r = await client.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=headers, params=params)
+    r.raise_for_status()
+    data = r.json()
+    return data if isinstance(data, list) else []
+
+
+def _cached_language(telegram_user_id, telegram_chat_id) -> str:
+    cache = _load_customer_language_cache()
+    for key in (f"user:{telegram_user_id}", f"chat:{telegram_chat_id}"):
+        value = str(cache.get(key) or "").split("-", 1)[0].lower()
+        if re.fullmatch(r"[a-z]{2,3}", value):
+            return value
+    return ""
+
+
+async def crm_detect_language_for_chat(telegram_chat_id: int) -> str:
+    """Lingua reale del cliente, ricavata dagli ultimi suoi messaggi salvati nel CRM."""
+    try:
+        leads = await _crm_get("crm_leads", {
+            "select": "id", "telegram_chat_id": f"eq.{telegram_chat_id}", "limit": "1"})
+        if not leads:
+            return ""
+        convs = await _crm_get("crm_conversations", {
+            "select": "id", "lead_id": f"eq.{leads[0]['id']}"})
+        ids = ",".join(str(c["id"]) for c in convs)
+        if not ids:
+            return ""
+        msgs = await _crm_get("crm_messages", {
+            "select": "body", "conversation_id": f"in.({ids})", "direction": "eq.in",
+            "order": "created_at.desc", "limit": "10"})
+        for m in msgs:
+            body = (m.get("body") or "").strip()
+            if len(body) >= 12:
+                lang = await detect_text_language(body)
+                if lang:
+                    return lang
+    except Exception as exc:
+        log.warning("Rilevamento lingua dal CRM non disponibile: %s", exc)
+    return ""
+
+
+async def crm_recent_customers(days: int) -> list[dict]:
+    """Tutti i clienti con almeno un messaggio (ricevuto o inviato) negli ultimi N giorni, dal CRM."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    result: dict[int, dict] = {}
+    try:
+        convs = await _crm_get("crm_conversations", {
+            "select": "id,lead_id,last_message_at", "last_message_at": f"gte.{cutoff}",
+            "order": "last_message_at.desc", "limit": "3000"})
+        lead_conv: dict[str, list[str]] = {}
+        for c in convs:
+            if c.get("lead_id"):
+                lead_conv.setdefault(str(c["lead_id"]), []).append(str(c["id"]))
+        lead_ids = list(lead_conv)
+        for i in range(0, len(lead_ids), 80):
+            chunk = lead_ids[i:i + 80]
+            leads = await _crm_get("crm_leads", {
+                "select": "id,telegram_chat_id,telegram_user_id,full_name,username,language",
+                "id": f"in.({','.join(chunk)})", "telegram_chat_id": "not.is.null"})
+            for lead in leads:
+                try:
+                    chat_id = int(lead["telegram_chat_id"])
+                    user_id = int(lead.get("telegram_user_id") or chat_id)
+                except (TypeError, ValueError):
+                    continue
+                if chat_id <= 0 or is_admin_user(user_id):
+                    continue
+                language = _cached_language(user_id, chat_id)
+                if not language:
+                    language = await crm_detect_language_for_chat(chat_id)
+                    if language:
+                        remember_customer_language(user_id, chat_id, language)
+                if not language:
+                    language = str(lead.get("language") or "").split("-", 1)[0].lower() or "it"
+                result[user_id] = {
+                    "user_id": user_id, "chat_id": chat_id,
+                    "name": lead.get("full_name") or "", "username": lead.get("username") or "",
+                    "language": language,
+                }
+    except Exception as exc:
+        log.warning("Elenco clienti dal CRM non disponibile: %s", exc)
+    # Aggiunge chi risulta dal registro locale ma non e' ancora nel CRM.
+    for entry in recent_customers(days):
+        result.setdefault(entry["user_id"], entry)
+    return sorted(result.values(), key=lambda r: str(r.get("name") or ""))
+
+
 async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/invia_tutti [giorni=N] testo in italiano: anteprima, poi invio dopo conferma."""
     msg = update.effective_message
@@ -1288,7 +1380,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             "/invia_tutti giorni=5 testo"
         )
         return
-    recipients = recent_customers(days)
+    recipients = await crm_recent_customers(days)
     if not recipients:
         await msg.reply_text(
             f"Nessun cliente registrato negli ultimi {days} giorni. Il registro parte da quando e' stato "
@@ -1344,7 +1436,7 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def run_broadcast(app, report_chat_id: int, text: str, days: int) -> None:
-    recipients = recent_customers(days)
+    recipients = await crm_recent_customers(days)
     translations: dict[str, tuple[str, bool]] = {"it": (text, True)}
     sent = 0
     failed: list[str] = []
@@ -1514,24 +1606,6 @@ async def crm_record_forum_reply(mapping: dict, body: str) -> None:
 
 
 
-async def crm_schema_probe() -> None:
-    """Diagnostica una tantum: verifica quali tabelle CRM il bot puo' leggere."""
-    headers = dict(CRM_HEADERS)
-    headers.pop("Prefer", None)
-    for table in ("crm_leads", "crm_telegram_topics", "crm_messages", "crm_conversations"):
-        try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                r = await client.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=headers, params={"select": "*", "limit": "1"})
-            if r.status_code < 300:
-                rows = r.json()
-                keys = sorted(rows[0].keys()) if rows else []
-                log.info("PROBE %s: ok colonne=%s", table, keys)
-            else:
-                log.info("PROBE %s: %s %s", table, r.status_code, r.text[:120])
-        except Exception as exc:
-            log.info("PROBE %s: errore %s", table, exc)
-
-
 async def forum_operator_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Inoltra al cliente le risposte scritte dagli operatori nel suo Topic."""
     msg = update.effective_message
@@ -1582,6 +1656,12 @@ async def forum_operator_message(update: Update, context: ContextTypes.DEFAULT_T
         return
     try:
         if msg.text:
+            if not _cached_language(mapping.get("telegram_user_id"), mapping.get("telegram_chat_id")):
+                # Dopo un riavvio la lingua non e' in memoria: la ricavo dai
+                # messaggi reali del cliente salvati nel CRM.
+                detected = await crm_detect_language_for_chat(int(mapping["telegram_chat_id"]))
+                if detected:
+                    remember_customer_language(int(mapping["telegram_user_id"]), int(mapping["telegram_chat_id"]), detected)
             target_language = customer_language_for_topic(mapping)
             body, translated = await google_translate_from_italian(
                 msg.text, target_language,
@@ -3420,7 +3500,6 @@ async def post_init(app):
     else:
         log.warning("Coda messaggi operatore DISATTIVATA (OUTBOX_ENABLED=0)")
     app.create_task(poll_smart_followups(), name="crm-smart-followups")
-    app.create_task(crm_schema_probe(), name="crm-schema-probe")
     app.create_task(poll_signal_room_expirations(app), name="signal-room-24h-enforcement")
     app.create_task(telegram_connectivity_watchdog(app), name="telegram-connectivity-watchdog")
     log.info("Signal room 24h enforcement enabled for %s", SIGNAL_ROOM_URL)
