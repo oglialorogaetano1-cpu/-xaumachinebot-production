@@ -1367,6 +1367,18 @@ async def crm_recent_customers(days: int) -> list[dict]:
     return sorted(result.values(), key=lambda r: str(r.get("name") or ""))
 
 
+async def _reply_retry(msg, *args, **kwargs):
+    """Risponde con piu' tentativi: la rete verso Telegram a volte cade per qualche secondo."""
+    last = None
+    for attempt in range(5):
+        try:
+            return await msg.reply_text(*args, **kwargs)
+        except (TimedOut, NetworkError) as exc:
+            last = exc
+            await asyncio.sleep(2 + attempt * 2)
+    raise last
+
+
 async def broadcast_check_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/invia_verifica [giorni]: controlla, senza inviare niente, chi e' raggiungibile."""
     user = update.effective_user
@@ -1426,7 +1438,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             exclude_deposited = True
         rest = (match.group(2) or "").strip()
     if not rest and not photo_id:
-        await msg.reply_text(
+        await _reply_retry(msg, 
             "Scrivi il messaggio dopo il comando, in italiano. Esempio:\n"
             "/invia_tutti Ciao a tutti, oggi il supporto resta chiuso.\n\n"
             "Per inviare anche una foto: mandala con la didascalia che inizia con /invia_tutti.\n\n"
@@ -1445,7 +1457,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         already = sum(1 for r in recipients if r["user_id"] not in todo)
         recipients = [r for r in recipients if r["user_id"] in todo]
     if not recipients:
-        await msg.reply_text(
+        await _reply_retry(msg, 
             f"Nessun cliente registrato negli ultimi {days} giorni. Il registro parte da quando e' stato "
             "attivato e si riempie con i nuovi messaggi dei clienti."
         )
@@ -1472,7 +1484,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     ], [
         InlineKeyboardButton("🧪 Prova su di me", callback_data=f"bc:test:{token}"),
     ]])
-    await msg.reply_text(
+    await _reply_retry(msg, 
         f"Anteprima invio a tutti.\nDestinatari: {len(recipients)} (scritto negli ultimi {days} giorni)\n"
         f"Lingue: {breakdown}\n{'Con foto allegata.' if photo_id else ''}"
         f"{chr(10) + 'Esclusi perche hanno gia depositato: ' + str(excluded) if exclude_deposited else ''}{chr(10) + 'Saltati perche gia raggiunti dall invio precedente: ' + str(already) if retry_failed else ''}\n\nTesto:\n{rest[:1500]}{sample}",
