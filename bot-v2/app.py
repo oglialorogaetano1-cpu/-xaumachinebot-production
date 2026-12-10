@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import Conflict, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter, TimedOut
 from telegram.ext import Application, ApplicationHandlerStop, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler, CommandHandler, MessageHandler, ContextTypes, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1412,13 +1412,16 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     photo_id = msg.photo[-1].file_id if msg.photo else ""
     days = BROADCAST_DEFAULT_DAYS
     exclude_deposited = False
+    retry_failed = False
     while True:
-        match = re.match(r"(giorni=\d{1,3}|escludi=depositi)(?:\s+(.*))?$", rest, flags=re.S | re.I)
+        match = re.match(r"(giorni=\d{1,3}|escludi=depositi|riprova=falliti)(?:\s+(.*))?$", rest, flags=re.S | re.I)
         if not match:
             break
         option = match.group(1).lower()
         if option.startswith("giorni="):
             days = max(1, min(int(option.split("=")[1]), 365))
+        elif option.startswith("riprova"):
+            retry_failed = True
         else:
             exclude_deposited = True
         rest = (match.group(2) or "").strip()
@@ -1436,6 +1439,11 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if exclude_deposited:
         excluded = sum(1 for r in recipients if r.get("deposited"))
         recipients = [r for r in recipients if not r.get("deposited")]
+    already = 0
+    if retry_failed:
+        todo = _load_broadcast_failed()
+        already = sum(1 for r in recipients if r["user_id"] not in todo)
+        recipients = [r for r in recipients if r["user_id"] in todo]
     if not recipients:
         await msg.reply_text(
             f"Nessun cliente registrato negli ultimi {days} giorni. Il registro parte da quando e' stato "
@@ -1457,7 +1465,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         sample = f"\n\nEsempio in {top}:\n{translated[:600]}" if ok else f"\n\nTraduzione di prova in {top} non riuscita."
     token = secrets.token_urlsafe(6)
     pending = context.application.bot_data.setdefault("broadcast_pending", {})
-    pending[token] = {"text": rest, "photo": photo_id, "days": days, "admin": user.id, "created": time.monotonic(), "test_lang": test_lang, "exclude_deposited": exclude_deposited}
+    pending[token] = {"text": rest, "photo": photo_id, "days": days, "admin": user.id, "created": time.monotonic(), "test_lang": test_lang, "exclude_deposited": exclude_deposited, "retry_failed": retry_failed}
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Conferma invio", callback_data=f"bc:go:{token}"),
         InlineKeyboardButton("❌ Annulla", callback_data=f"bc:no:{token}"),
@@ -1467,7 +1475,7 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await msg.reply_text(
         f"Anteprima invio a tutti.\nDestinatari: {len(recipients)} (scritto negli ultimi {days} giorni)\n"
         f"Lingue: {breakdown}\n{'Con foto allegata.' if photo_id else ''}"
-        f"{chr(10) + 'Esclusi perche hanno gia depositato: ' + str(excluded) if exclude_deposited else ''}\n\nTesto:\n{rest[:1500]}{sample}",
+        f"{chr(10) + 'Esclusi perche hanno gia depositato: ' + str(excluded) if exclude_deposited else ''}{chr(10) + 'Saltati perche gia raggiunti dall invio precedente: ' + str(already) if retry_failed else ''}\n\nTesto:\n{rest[:1500]}{sample}",
         reply_markup=keyboard,
     )
 
@@ -1523,15 +1531,40 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer("Invio avviato.")
     await query.edit_message_reply_markup(reply_markup=None)
     context.application.create_task(
-        run_broadcast(context.application, query.message.chat_id, job["text"], job["days"], job.get("photo", ""), job.get("exclude_deposited", False)),
+        run_broadcast(context.application, query.message.chat_id, job["text"], job["days"], job.get("photo", ""), job.get("exclude_deposited", False), job.get("retry_failed", False)),
         name="broadcast-all",
     )
 
 
-async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id: str = "", exclude_deposited: bool = False) -> None:
+BROADCAST_SENT_PATH = Path(os.environ.get("BROADCAST_SENT_PATH", "/data/last-broadcast.json"))
+
+
+BROADCAST_SEED_FAILED = {1020860387, 8860556176, 8840889358, 231561476, 581235466, 275306513, 353475812, 680234039, 9286863594, 672669364, 356566529, 6950292809, 1387590410, 521596531, 8123529533, 664954022, 6570617754, 7867066821, 2006683076, 895824557, 9258471265, 7121674011, 838584727, 5226324649, 519988595, 6763217618, 317770582, 763167557, 1646952596, 7549322447, 5411452834, 8047307185, 663053057, 86533173, 7313484883}
+
+
+def _load_broadcast_failed() -> set:
+    try:
+        return {int(x) for x in json.loads(BROADCAST_SENT_PATH.read_text()).get("failed", [])}
+    except Exception:
+        return set(BROADCAST_SEED_FAILED)
+
+
+def _save_broadcast_failed(ids: set) -> None:
+    try:
+        BROADCAST_SENT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        BROADCAST_SENT_PATH.write_text(json.dumps({"failed": sorted(ids)}))
+    except Exception as exc:
+        log.warning("Salvataggio elenco invio non riuscito: %s", exc)
+
+
+async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id: str = "", exclude_deposited: bool = False, retry_failed: bool = False) -> None:
     recipients = await crm_recent_customers(days)
     if exclude_deposited:
         recipients = [r for r in recipients if not r.get("deposited")]
+    if retry_failed:
+        todo = _load_broadcast_failed()
+        recipients = [r for r in recipients if r["user_id"] in todo]
+    failed_ids: set = set()
     translations: dict[str, tuple[str, bool]] = {"it": (text, True)}
     sent = 0
     failed: list[str] = []
@@ -1549,6 +1582,7 @@ async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id
         try:
             connection_id = await crm_business_connection_id(r["chat_id"])
             parts = split_telegram_text(body)
+            last_error = ""
             for attempt in range(3):
                 try:
                     if photo_id:
@@ -1568,7 +1602,14 @@ async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id
                     break
                 except RetryAfter as exc:
                     await asyncio.sleep(float(exc.retry_after) + 1)
-                except (TimedOut, NetworkError):
+                except BadRequest as exc:
+                    last_error = str(exc)
+                    if connection_id:
+                        connection_id = None
+                        continue
+                    raise RuntimeError(last_error)
+                except (TimedOut, NetworkError) as exc:
+                    last_error = str(exc)
                     await asyncio.sleep(2)
                 except Exception:
                     if connection_id:
@@ -1577,12 +1618,14 @@ async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id
                         continue
                     raise
             else:
-                raise RuntimeError("invio non riuscito dopo 3 tentativi")
+                raise RuntimeError(f"invio non riuscito: {last_error or 'errore di rete'}")
             sent += 1
         except Exception as exc:
+            failed_ids.add(r["user_id"])
             log.warning("BROADCAST errore verso %s chat=%s: %s", label, r.get("chat_id"), exc)
             failed.append(f"{label} ({str(exc)[:60]})")
         await asyncio.sleep(BROADCAST_DELAY_SECONDS)
+    _save_broadcast_failed(failed_ids)
     report = f"✅ Inviato correttamente a: {sent} lead"
     if failed:
         report += f"\n⚠️ Non consegnati: {len(failed)}"
