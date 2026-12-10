@@ -1320,6 +1320,11 @@ def _has_deposit(value) -> bool:
         return False
 
 
+BROADCAST_EXCLUDE_IDS = {
+    int(x) for x in re.findall(r"\d+", os.environ.get("BROADCAST_EXCLUDE_IDS", "9198175036"))
+}
+
+
 async def crm_recent_customers(days: int) -> list[dict]:
     """Tutti i clienti con almeno un messaggio (ricevuto o inviato) negli ultimi N giorni, dal CRM."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
@@ -1364,6 +1369,10 @@ async def crm_recent_customers(days: int) -> list[dict]:
     # Aggiunge chi risulta dal registro locale ma non e' ancora nel CRM.
     for entry in recent_customers(days):
         result.setdefault(entry["user_id"], entry)
+    for blocked in BROADCAST_EXCLUDE_IDS:
+        result.pop(blocked, None)
+    for key in [k for k, v in result.items() if v.get("chat_id") in BROADCAST_EXCLUDE_IDS]:
+        result.pop(key, None)
     return sorted(result.values(), key=lambda r: str(r.get("name") or ""))
 
 
