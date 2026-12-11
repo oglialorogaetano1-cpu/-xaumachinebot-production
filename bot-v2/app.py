@@ -3034,6 +3034,74 @@ async def human(update, context):
             await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=f"Nuova richiesta operatore dal chat {chat_id}")
         except Exception as e: log.warning("Admin notification failed: %s", e)
 
+FIRST_CONTACT_WELCOME_IT = os.environ.get("FIRST_CONTACT_WELCOME_IT", "").strip()
+WELCOMED_CHATS_PATH = Path(os.environ.get("WELCOMED_CHATS_PATH", "/data/welcomed-chats.json"))
+_welcome_lock = asyncio.Lock()
+
+
+def _load_welcomed() -> set:
+    try:
+        return {int(x) for x in json.loads(WELCOMED_CHATS_PATH.read_text())}
+    except Exception:
+        return set()
+
+
+def _save_welcomed(ids: set) -> None:
+    try:
+        WELCOMED_CHATS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        WELCOMED_CHATS_PATH.write_text(json.dumps(sorted(ids)))
+    except Exception as exc:
+        log.warning("Salvataggio elenco benvenuti non riuscito: %s", exc)
+
+
+async def send_first_contact_welcome(update: Update, text: str) -> bool:
+    """Al primo messaggio di un cliente nuovo manda il benvenuto nella sua lingua.
+
+    Restituisce True se il benvenuto e' stato inviato.  Un cliente e' nuovo se non
+    ha ancora un Topic e non e' gia' stato salutato.
+    """
+    if not FIRST_CONTACT_WELCOME_IT:
+        return False
+    msg = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not msg or not user or not chat or user.is_bot or chat.type != "private":
+        return False
+    if is_admin_chat(chat.id) or is_admin_user(user.id):
+        return False
+    async with _welcome_lock:
+        welcomed = _load_welcomed()
+        if chat.id in welcomed:
+            return False
+        try:
+            existing = await crm_topic_lookup(telegram_user_id=user.id)
+        except Exception:
+            return False
+        if existing.get("message_thread_id"):
+            # cliente gia' conosciuto: non si saluta di nuovo
+            welcomed.add(chat.id)
+            _save_welcomed(welcomed)
+            return False
+        welcomed.add(chat.id)  # segnato subito: niente doppio benvenuto
+        _save_welcomed(welcomed)
+    language = (await detect_text_language(text or ""))
+    if not language:
+        language = str(getattr(user, "language_code", "") or "").split("-", 1)[0].lower() or "en"
+    body, ok = await google_translate_from_italian(FIRST_CONTACT_WELCOME_IT, language)
+    if not ok:
+        body = FIRST_CONTACT_WELCOME_IT
+    remember_customer_language(user.id, chat.id, language)
+    try:
+        await msg.reply_text(body, disable_web_page_preview=True)
+    except Exception as exc:
+        log.warning("Benvenuto primo contatto non inviato a %s: %s", chat.id, exc)
+        return False
+    # il benvenuto compare nel Topic come messaggio in uscita
+    await record_message(update, "in", text, "lead")
+    await record_message(update, "out", body, "ai")
+    return True
+
+
 async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if msg is None or not update.effective_chat:
@@ -3046,6 +3114,8 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Voice messages place their verified transcription here, then reuse the
     # same CRM, language, AI and escalation pipeline as ordinary text.
     testo = str(context.user_data.pop("_voice_transcription", "") or msg.text or "")
+    if await send_first_contact_welcome(update, testo):
+        return
     # Il messaggio continua a essere archiviato e visibile nel Topic, ma non
     # avvia alcuna risposta automatica finche' l'admin non la riaccende.
     if not AI_AUTOREPLY_ENABLED and not is_admin_chat(update.effective_chat.id):
