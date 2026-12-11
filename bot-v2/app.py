@@ -1658,8 +1658,36 @@ async def run_broadcast(app, report_chat_id: int, text: str, days: int, photo_id
     log.info("Invio a tutti concluso: %s consegnati, %s falliti", sent, len(failed))
 
 
+_EARLY_MIRRORED: set = set()
+
+
+async def early_mirror_inbound(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Inoltra nel Topic il testo del cliente subito, prima di ogni altra elaborazione."""
+    msg = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not msg or not user or not chat or user.is_bot or not (msg.text or "").strip():
+        return
+    if (msg.text or "").startswith("/") or is_admin_chat(chat.id) or is_admin_user(user.id):
+        return
+    if not support_forum_chat_id():
+        return
+    try:
+        existing = await crm_topic_lookup(telegram_user_id=user.id)
+    except Exception:
+        return
+    if not existing.get("message_thread_id"):
+        return  # nuovo cliente: il Topic lo crea il percorso normale
+    _EARLY_MIRRORED.add(update.update_id)
+    if len(_EARLY_MIRRORED) > 500:
+        _EARLY_MIRRORED.clear()
+    context.application.create_task(
+        mirror_text_to_forum(update, "in", msg.text, "lead", early=True), name="early-mirror"
+    )
+
+
 async def mirror_text_to_forum(update: Update, direction: str, body: str,
-                               sender_type: str | None = None) -> None:
+                               sender_type: str | None = None, early: bool = False) -> None:
     """Specchia nel Topic ogni messaggio privato ricevuto dal bot clienti.
 
     I contatti possono arrivare sia tramite Telegram Business sia direttamente
@@ -1678,76 +1706,82 @@ async def mirror_text_to_forum(update: Update, direction: str, body: str,
         return
     inbound = direction not in ("out", "outbound")
     if inbound:
+        mirrored = _EARLY_MIRRORED
+        if not early and getattr(update, "update_id", None) in mirrored:
+            mirrored.discard(update.update_id)
+            return
         record_customer_activity(update)
     label = "👤 Cliente" if inbound else (
         "🧑‍💼 Operatore" if sender_type == "human" else "🤖 Assistente"
     )
     topic_body = body[:3900]
-    # Nel Topic interno traduciamo soltanto i messaggi in entrata del cliente.
-    # Le risposte dell'assistente restano nella lingua realmente inviata al
-    # cliente: aggiungere una seconda versione italiana le faceva sembrare una
-    # risposta o un suggerimento non inviato.
-    if inbound:
-        source_body = body[:1800]
-        language = str(getattr(update.effective_user, "language_code", "") or "")
-        # Salva la lingua del testo reale prima della traduzione. Questo evita
-        # che un profilo Telegram impostato in italiano faccia inoltrare in
-        # italiano una risposta diretta a un cliente che scrive in inglese.
-        detected_from_text = await detect_text_language(source_body) if inbound else ""
-        italian, translated, detected_language = await google_translate_to_italian(source_body, language)
-        detected_language = detected_from_text or detected_language
-        if detected_language and update.effective_user and update.effective_chat:
-            remember_customer_language(
-                update.effective_user.id,
-                update.effective_chat.id,
-                detected_language,
-            )
-        # Blocca la lingua alla prima conversazione reale. Il profilo Telegram
-        # viene usato soltanto come valore iniziale; dopo la prima rilevazione
-        # non deve piu' cambiare se il cliente alterna italiano, inglese o
-        # spagnolo dentro la stessa chat.
-        if inbound and detected_language and update.effective_user:
-            saved = await crm_topic_lookup(telegram_user_id=update.effective_user.id)
-            saved_language = str(saved.get("language") or "").split("-", 1)[0].lower()
-            profile_language = str(getattr(update.effective_user, "language_code", "") or "").split("-", 1)[0].lower()
-            # Il profilo Telegram e' soltanto un valore iniziale. Correggilo
-            # una sola volta quando il primo messaggio reale mostra una lingua
-            # diversa; dopo, la lingua resta bloccata anche se il cliente
-            # alterna idiomi nella conversazione.
-            if not saved_language or (
-                saved_language == profile_language
-                and detected_language != profile_language
-            ):
-                await crm_set_customer_language(update.effective_user.id, detected_language)
-        if translated:
-            topic_body = f"{source_body}\n\n🇮🇹 Traduzione italiana\n{italian[:1800]}"
-    try:
-        await update.get_bot().send_message(
-            chat_id=int(forum_chat_id),
-            message_thread_id=thread_id,
-            text=f"{label}\n{topic_body}",
-            disable_web_page_preview=True,
-        )
-    except Exception as exc:
-        log.warning("Inoltro testo al Topic fallito: %s", exc)
-        if not is_missing_thread_error(exc):
-            return
-        # Il Topic salvato non esiste piu' (cancellato o ricreato a mano):
-        # ne creiamo uno nuovo, aggiorniamo l'associazione e rimandiamo il
-        # messaggio con la traduzione, che altrimenti andrebbe perso.
-        new_thread_id = await ensure_customer_topic(update, force_new=True)
-        if not new_thread_id:
-            return
+    bot = update.get_bot()
+
+    async def post(text: str):
+        """Invia nel Topic; se il Topic non esiste piu' ne crea uno nuovo."""
         try:
-            await update.get_bot().send_message(
-                chat_id=int(forum_chat_id),
-                message_thread_id=new_thread_id,
-                text=f"{label}\n{topic_body}",
+            return await bot.send_message(
+                chat_id=int(forum_chat_id), message_thread_id=thread_id,
+                text=text, disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            log.warning("Inoltro testo al Topic fallito: %s", exc)
+            if not is_missing_thread_error(exc):
+                return None
+            # Il Topic salvato non esiste piu' (cancellato o ricreato a mano):
+            # ne creiamo uno nuovo e rimandiamo il messaggio.
+            new_thread_id = await ensure_customer_topic(update, force_new=True)
+            if not new_thread_id:
+                return None
+            try:
+                sent_msg = await bot.send_message(
+                    chat_id=int(forum_chat_id), message_thread_id=new_thread_id,
+                    text=text, disable_web_page_preview=True,
+                )
+                log.info("Topic cliente ricreato (thread %s) e messaggio reinoltrato", new_thread_id)
+                return sent_msg
+            except Exception as retry_exc:
+                log.warning("Reinoltro nel nuovo Topic fallito: %s", retry_exc)
+                return None
+
+    # Il messaggio originale arriva subito nel Topic; la traduzione italiana
+    # viene aggiunta modificando lo stesso messaggio appena e' pronta.
+    sent = await post(f"{label}\n{topic_body}")
+    if not inbound:
+        return
+    source_body = body[:1800]
+    language = str(getattr(update.effective_user, "language_code", "") or "")
+    # Salva la lingua del testo reale prima della traduzione. Questo evita
+    # che un profilo Telegram impostato in italiano faccia inoltrare in
+    # italiano una risposta diretta a un cliente che scrive in inglese.
+    italian, translated, detected_language = await google_translate_to_italian(source_body, language)
+    if detected_language and update.effective_user and update.effective_chat:
+        remember_customer_language(
+            update.effective_user.id,
+            update.effective_chat.id,
+            detected_language,
+        )
+    # Il profilo Telegram e' soltanto un valore iniziale: correggilo una sola
+    # volta quando il primo messaggio reale mostra una lingua diversa; dopo,
+    # la lingua resta bloccata anche se il cliente alterna idiomi.
+    if detected_language and update.effective_user:
+        saved = await crm_topic_lookup(telegram_user_id=update.effective_user.id)
+        saved_language = str(saved.get("language") or "").split("-", 1)[0].lower()
+        profile_language = str(getattr(update.effective_user, "language_code", "") or "").split("-", 1)[0].lower()
+        if not saved_language or (
+            saved_language == profile_language
+            and detected_language != profile_language
+        ):
+            await crm_set_customer_language(update.effective_user.id, detected_language)
+    if translated and sent is not None:
+        try:
+            await bot.edit_message_text(
+                chat_id=int(forum_chat_id), message_id=sent.message_id,
+                text=f"{label}\n{source_body}\n\n🇮🇹 Traduzione italiana\n{italian[:1800]}",
                 disable_web_page_preview=True,
             )
-            log.info("Topic cliente ricreato (thread %s) e messaggio reinoltrato", new_thread_id)
-        except Exception as retry_exc:
-            log.warning("Reinoltro nel nuovo Topic fallito: %s", retry_exc)
+        except Exception as exc:
+            log.warning("Aggiunta traduzione al messaggio del Topic fallita: %s", exc)
 
 
 async def crm_record_forum_reply(mapping: dict, body: str) -> None:
@@ -3739,7 +3773,7 @@ def main():
         log.warning("Telegram polling disabled for this service")
         threading.Event().wait()
         return
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).concurrent_updates(True).build()
     app.add_error_handler(on_error)
     app.add_handler(MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, block_customer_commands_in_manual_mode), group=-1)
     for cmd, fn in {"start":start,"help":help_cmd,"registrazione":registration,"sala_segnali":signals,"verifica_ib":verify_ib,"deposito":deposit,"guida_bot":guide,"screenshot":screenshot,"intervento_umano":human,"attiva_supporto":activate_support_forum,"statistiche_canale":channel_stats,"ai_accendi":ai_global_control,"ai_spegni":ai_global_control,"invia_tutti":broadcast_command,"invia_verifica":broadcast_check_command}.items():
@@ -3750,6 +3784,7 @@ def main():
     app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(?:go|no|test):"))
     app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"^/invia_tutti") & filters.ChatType.PRIVATE, broadcast_photo_command), group=-1)
     app.add_handler(MessageHandler(filters.ChatType.SUPERGROUP, forum_operator_message), group=1)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, early_mirror_inbound), group=-2)
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, payment_screenshot_message))
     app.add_handler(MessageHandler(filters.VOICE & filters.ChatType.PRIVATE, voice_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, text_message))
