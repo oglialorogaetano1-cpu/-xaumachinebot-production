@@ -3034,7 +3034,68 @@ async def human(update, context):
             await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=f"Nuova richiesta operatore dal chat {chat_id}")
         except Exception as e: log.warning("Admin notification failed: %s", e)
 
-FIRST_CONTACT_WELCOME_IT = os.environ.get("FIRST_CONTACT_WELCOME_IT", "").strip()
+FIRST_CONTACT_WELCOME_DEFAULT = """Ciao! 👋 Eccomi!
+
+Immagino tu abbia già visto il nostro bot lavorare in diretta e abbia avuto modo di farti un’idea di come funziona. 😎
+
+Per iniziare è davvero semplice: l’installazione è completamente gratuita, non ci sono costi di attivazione né licenze da acquistare.
+
+L’unico investimento è il tuo deposito iniziale su PU Prime, che sarà il capitale utilizzato dal software per operare sui mercati.
+
+Noi guadagniamo esclusivamente il 30% sui profitti generati.
+
+🚀 COME SI PARTE?
+
+Se non sei ancora registrato su PU Prime, puoi farlo direttamente da questo link:
+
+https://puvip.co/la-partners/Udi0iqqT
+
+Codice IB: 33775032
+
+Se invece sei già registrato su PU Prime, nessun problema!
+
+Ti basta:
+
+1. Accedere al tuo account PU Prime.
+2. Andare nella sezione Profilo.
+3. Selezionare Trasferimento IB / CPA.
+4. Scegliere IB e inserire il codice 33775032.
+5. Attendere la conferma del broker, generalmente entro circa un’ora.
+
+Una volta completato, mi mandi nome e cognome e ti invio la guida per installare e attivare il bot.
+
+🎁 BONUS DI BENVENUTO
+
+PU Prime prevede una promozione fino al 100% sul primo deposito, fino a un bonus massimo di 1.000€, secondo i termini e le condizioni del broker.
+
+❓ DOMANDE FREQUENTI
+
+🔹 Il bot lavora tutto il giorno?
+
+Sì! Lavora in autonomia 24 ore su 24, dal lunedì al venerdì (5 giorni su 7).
+
+🔹 Hai uno storico dei risultati?
+
+Certamente! Anzi, facciamo di meglio: posso fornirti le credenziali di accesso a un mio account MT5 LIVE, così puoi entrare personalmente, controllare lo storico delle operazioni e vedere i risultati direttamente sulla piattaforma, senza doverti fidare soltanto delle mie parole.
+
+🔹 Possiamo bruciare il conto?
+
+Ti rispondo con la massima sincerità: non esiste un Expert Advisor che possa garantire di non perdere mai il capitale. Chi ti promette il contrario non è trasparente.
+
+Il nostro EA è stato sviluppato per lavorare con una propria strategia di gestione delle operazioni e del rischio. Ma il rischio rimane sempre presente.
+
+Per questo ti invito a controllare personalmente lo storico e a valutare il funzionamento del bot.
+
+😎 E C’È ANCHE UN’ALTRA OPPORTUNITÀ!
+
+Se il bot ti piace, ti trovi bene e vuoi farlo conoscere ad altre persone, puoi anche guadagnare commissioni portando nuovi clienti.
+
+Le commissioni vengono riconosciute direttamente da PU Prime attraverso il mio programma affiliato.
+
+Ma una cosa alla volta: intanto partiamo con te!
+
+Se hai altre domande o qualcosa non ti è chiaro, scrivimi tranquillamente. Sono qui per aiutarti! 🤝"""
+FIRST_CONTACT_WELCOME_IT = (os.environ.get("FIRST_CONTACT_WELCOME_IT", "") or FIRST_CONTACT_WELCOME_DEFAULT).strip()
 WELCOMED_CHATS_PATH = Path(os.environ.get("WELCOMED_CHATS_PATH", "/data/welcomed-chats.json"))
 _welcome_lock = asyncio.Lock()
 
