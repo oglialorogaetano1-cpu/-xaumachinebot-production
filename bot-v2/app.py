@@ -1749,6 +1749,7 @@ async def mirror_text_to_forum(update: Update, direction: str, body: str,
     sent = await post(f"{label}\n{topic_body}")
     if not inbound:
         return
+    label_base = label
     source_body = body[:1800]
     language = str(getattr(update.effective_user, "language_code", "") or "")
     # Salva la lingua del testo reale prima della traduzione. Questo evita
@@ -1777,7 +1778,7 @@ async def mirror_text_to_forum(update: Update, direction: str, body: str,
         try:
             await bot.edit_message_text(
                 chat_id=int(forum_chat_id), message_id=sent.message_id,
-                text=f"{label}\n{source_body}\n\n🇮🇹 Traduzione italiana\n{italian[:1800]}",
+                text=f"{label} · 🌐 {detected_language or '?'}\n{source_body}\n\n🇮🇹 Traduzione italiana\n{italian[:1800]}",
                 disable_web_page_preview=True,
             )
         except Exception as exc:
@@ -2939,6 +2940,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await track_start(update, deep_link_code)
     await record_message(update, "in", msg.text or "/start", "lead")
     welcome_message = await get_welcome_message(deep_link_code)
+    # Il benvenuto parte nella lingua del cliente: quella gia' rilevata, altrimenti
+    # la lingua del profilo Telegram (e' il solo indizio prima del primo testo).
+    user = update.effective_user
+    if user and update.effective_chat and not is_admin_user(user.id):
+        lang = _cached_language(user.id, update.effective_chat.id)
+        if not lang:
+            lang = str(getattr(user, "language_code", "") or "").split("-", 1)[0].lower()
+        if lang and lang != "it":
+            translated_welcome, ok = await google_translate_from_italian(welcome_message, lang)
+            if ok:
+                welcome_message = translated_welcome
+                remember_customer_language(user.id, update.effective_chat.id, lang)
     await msg.reply_text(welcome_message, disable_web_page_preview=True)
     await record_message(update, "out", welcome_message, "ai")
 
