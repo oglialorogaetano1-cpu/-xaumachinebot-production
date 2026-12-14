@@ -1785,6 +1785,76 @@ async def mirror_text_to_forum(update: Update, direction: str, body: str,
             log.warning("Aggiunta traduzione al messaggio del Topic fallita: %s", exc)
 
 
+async def mirror_media_to_forum(update: Update) -> None:
+    """Inoltra nel Topic del cliente foto, documenti, video e altri allegati (non solo il testo)."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    forum_chat_id = support_forum_chat_id()
+    if not msg or not chat or not user or user.is_bot or not forum_chat_id:
+        return
+    if chat.type != "private" or is_admin_chat(chat.id) or is_admin_user(user.id):
+        return
+    bot = update.get_bot()
+    if msg.photo:
+        kind, fid = "photo", msg.photo[-1].file_id
+    elif msg.document:
+        kind, fid = "document", msg.document.file_id
+    elif msg.video:
+        kind, fid = "video", msg.video.file_id
+    elif msg.video_note:
+        kind, fid = "video_note", msg.video_note.file_id
+    elif msg.audio:
+        kind, fid = "audio", msg.audio.file_id
+    elif msg.voice:
+        kind, fid = "voice", msg.voice.file_id
+    elif msg.animation:
+        kind, fid = "animation", msg.animation.file_id
+    elif msg.sticker:
+        kind, fid = "sticker", msg.sticker.file_id
+    else:
+        return
+    senders = {"photo": bot.send_photo, "document": bot.send_document, "video": bot.send_video,
+               "video_note": bot.send_video_note, "audio": bot.send_audio, "voice": bot.send_voice,
+               "animation": bot.send_animation, "sticker": bot.send_sticker}
+    caption = f"👤 Cliente · allegato ({kind})" + (f"\n{(msg.caption or '')[:900]}" if msg.caption else "")
+
+    async def send_to(thread_id: int) -> None:
+        kwargs = {"chat_id": int(forum_chat_id), "message_thread_id": thread_id, kind: fid}
+        if kind not in ("video_note", "sticker"):
+            kwargs["caption"] = caption
+        await senders[kind](**kwargs)
+        if kind in ("video_note", "sticker"):
+            await bot.send_message(chat_id=int(forum_chat_id), message_thread_id=thread_id, text=caption)
+
+    thread_id = await ensure_customer_topic(update)
+    if not thread_id:
+        return
+    record_customer_activity(update)
+    try:
+        await send_to(thread_id)
+    except Exception as exc:
+        log.warning("Inoltro allegato al Topic fallito: %s", exc)
+        if not is_missing_thread_error(exc):
+            return
+        new_thread_id = await ensure_customer_topic(update, force_new=True)
+        if new_thread_id:
+            try:
+                await send_to(new_thread_id)
+            except Exception as retry_exc:
+                log.warning("Reinoltro allegato nel nuovo Topic fallito: %s", retry_exc)
+
+
+async def media_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Allegati diversi da foto/vocali: li registra e li mostra nel Topic, senza rispondere al cliente."""
+    msg = update.effective_message
+    if not msg:
+        return
+    await record_message(update, "in", (msg.caption or "[Allegato ricevuto]"), "lead")
+    await mirror_media_to_forum(update)
+
+
+
 async def crm_record_forum_reply(mapping: dict, body: str) -> None:
     """Registra la risposta umana senza rimandarla una seconda volta al Topic."""
     headers = dict(CRM_HEADERS)
@@ -3448,6 +3518,7 @@ async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if update.effective_user and update.effective_user.is_bot:
         return
+    context.application.create_task(mirror_media_to_forum(update), name="mirror-voice")
     try:
         transcription = await transcribe_voice_message(update)
     except Exception as exc:
@@ -3473,7 +3544,9 @@ async def payment_screenshot_message(update: Update, context: ContextTypes.DEFAU
         # La foto resta tracciata nel CRM/Topic, senza richieste o messaggi
         # automatici al cliente.
         await record_message(update, "in", caption or "[Foto ricevuta]", "lead")
+        await mirror_media_to_forum(update)
         return
+    await mirror_media_to_forum(update)
     match = ORDER_ID_RE.search(caption)
     if not match:
         await msg.reply_text(
@@ -3931,6 +4004,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, early_mirror_inbound), group=-2)
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE, payment_screenshot_message))
     app.add_handler(MessageHandler(filters.VOICE & filters.ChatType.PRIVATE, voice_message))
+    app.add_handler(MessageHandler((filters.Document.ALL | filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.ANIMATION | filters.Sticker.ALL) & filters.ChatType.PRIVATE, media_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, text_message))
     log.info("XAU Machine Bot v2 online")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
